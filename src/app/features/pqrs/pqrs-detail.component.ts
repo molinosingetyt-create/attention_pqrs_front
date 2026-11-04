@@ -4,6 +4,9 @@ import { ActivatedRoute, RouterLink } from '@angular/router';
 import { FormBuilder, FormsModule, ReactiveFormsModule, Validators } from '@angular/forms';
 import { MatIconModule } from '@angular/material/icon';
 import { MatSnackBar } from '@angular/material/snack-bar';
+import { MatProgressBarModule } from '@angular/material/progress-bar';
+import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
+import { finalize } from 'rxjs';
 import { environment } from '@env/environment';
 import { AuthService } from '@app/core/services/auth.service';
 import { PqrsService } from '@app/core/services/pqrs.service';
@@ -39,7 +42,11 @@ const emptyNuevoProducto = (): ProductoDraft => ({
 @Component({
   selector: 'app-pqrs-detail',
   standalone: true,
-  imports: [CommonModule, FormsModule, ReactiveFormsModule, RouterLink, MatIconModule, DatePipe, DecimalPipe],
+  styles: [`
+    .btn-spinner { display: inline-block; vertical-align: middle; margin-right: 0.375rem; }
+    .btn-spinner ::ng-deep circle { stroke: currentColor !important; }
+  `],
+  imports: [CommonModule, FormsModule, ReactiveFormsModule, RouterLink, MatIconModule, MatProgressBarModule, MatProgressSpinnerModule, DatePipe, DecimalPipe],
   template: `
     <div *ngIf="pqrs() as p" class="space-y-6">
       <a routerLink="/pqrs" class="text-brand hover:underline flex items-center">
@@ -502,9 +509,12 @@ const emptyNuevoProducto = (): ProductoDraft => ({
                   </p>
                 </div>
 
+                <mat-progress-bar *ngIf="analisisSavingProductoId() === prod.id" mode="indeterminate"></mat-progress-bar>
                 <div class="flex justify-end">
-                  <button type="submit" class="btn-primary text-sm" [disabled]="analisisSavingProductoId() === prod.id">
-                    <mat-icon>save</mat-icon> Guardar análisis
+                  <button type="submit" class="btn-primary text-sm" [disabled]="analisisSavingProductoId() !== null">
+                    <mat-spinner *ngIf="analisisSavingProductoId() === prod.id; else iconAnalisis" diameter="18" class="btn-spinner"></mat-spinner>
+                    <ng-template #iconAnalisis><mat-icon>save</mat-icon></ng-template>
+                    {{ analisisSavingProductoId() === prod.id ? 'Guardando...' : 'Guardar análisis' }}
                   </button>
                 </div>
               </form>
@@ -543,7 +553,13 @@ const emptyNuevoProducto = (): ProductoDraft => ({
           </select>
           <input class="input sm:col-span-1 lg:col-span-2" formControlName="descripcion"
                  placeholder="Descripción del seguimiento..." />
-          <button type="submit" class="btn-primary sm:col-span-2 lg:col-span-1">Agregar seguimiento</button>
+          <button type="submit" class="btn-primary sm:col-span-2 lg:col-span-1" [disabled]="segSaving()">
+            <mat-spinner *ngIf="segSaving()" diameter="18" class="btn-spinner"></mat-spinner>
+            {{ segSaving() ? 'Guardando...' : 'Agregar seguimiento' }}
+          </button>
+          <div *ngIf="segSaving()" class="sm:col-span-2 lg:col-span-4">
+            <mat-progress-bar mode="indeterminate"></mat-progress-bar>
+          </div>
         </form>
         <p *ngIf="!puedeGestionarSeguimiento() && !pqrsEsTerminal(p)" class="text-sm text-gray-500 mb-4">
           El historial de seguimiento lo gestionan administración o administrativo comercial.
@@ -625,9 +641,12 @@ const emptyNuevoProducto = (): ProductoDraft => ({
               placeholder="Observaciones adicionales (opcional)"></textarea>
           </div>
 
+          <mat-progress-bar *ngIf="satisfaccionSaving()" mode="indeterminate"></mat-progress-bar>
           <div class="flex justify-end">
             <button type="submit" class="btn-primary" [disabled]="satisfaccionSaving()">
-              <mat-icon>save</mat-icon> Guardar satisfacción
+              <mat-spinner *ngIf="satisfaccionSaving(); else iconSatisfaccion" diameter="18" class="btn-spinner"></mat-spinner>
+              <ng-template #iconSatisfaccion><mat-icon>save</mat-icon></ng-template>
+              {{ satisfaccionSaving() ? 'Guardando...' : 'Guardar satisfacción' }}
             </button>
           </div>
         </form>
@@ -659,6 +678,7 @@ export class PqrsDetailComponent implements OnInit {
   protected analisisSavingProductoId = signal<number | null>(null);
   protected satisfaccionSubmitted = signal(false);
   protected satisfaccionSaving = signal(false);
+  protected segSaving = signal(false);
   protected savingProductoId = signal<number | null>(null);
   protected deletingProductoId = signal<number | null>(null);
   protected productDrafts = signal<Record<number, ProductoDraft>>({});
@@ -847,8 +867,9 @@ export class PqrsDetailComponent implements OnInit {
     this.loadCatalogos();
   }
 
-  load(id: number): void {
-    this.svc.detail(id).subscribe((p) => {
+  /** Recarga la PQRS; `onDone` se ejecuta al terminar (éxito o error). */
+  load(id: number, onDone?: () => void): void {
+    this.svc.detail(id).pipe(finalize(() => onDone?.())).subscribe((p) => {
       this.pqrs.set(p);
       this.resetEditForm(p);
       this.segForm.controls.estado.setValue(
@@ -1051,6 +1072,7 @@ export class PqrsDetailComponent implements OnInit {
     const comentario = (draft.comentario || '').trim();
     if (!comentario) return;
 
+    if (this.analisisSavingProductoId() !== null) return;
     this.analisisSavingProductoId.set(productoId);
     this.svc
       .guardarAnalisisProducto(p.id, productoId, {
@@ -1060,8 +1082,8 @@ export class PqrsDetailComponent implements OnInit {
       .subscribe({
         next: () => {
           this.snack.open('Análisis guardado', 'Cerrar', { duration: 2000 });
-          this.analisisSavingProductoId.set(null);
-          this.load(p.id);
+          // Mantener bloqueado hasta que se recargue la información.
+          this.load(p.id, () => this.analisisSavingProductoId.set(null));
         },
         error: (e) => {
           this.analisisSavingProductoId.set(null);
@@ -1092,6 +1114,7 @@ export class PqrsDetailComponent implements OnInit {
     const raw = this.satisfaccionForm.getRawValue();
     if (raw.expectativa_cumplida == null) return;
 
+    if (this.satisfaccionSaving()) return;
     this.satisfaccionSaving.set(true);
     this.svc.guardarSatisfaccionCliente(p.id, {
       expectativa_cumplida: raw.expectativa_cumplida,
@@ -1099,8 +1122,7 @@ export class PqrsDetailComponent implements OnInit {
     }).subscribe({
       next: () => {
         this.snack.open('Satisfacción guardada', 'Cerrar', { duration: 2000 });
-        this.satisfaccionSaving.set(false);
-        this.load(p.id);
+        this.load(p.id, () => this.satisfaccionSaving.set(false));
       },
       error: (e) => {
         this.satisfaccionSaving.set(false);
@@ -1168,10 +1190,21 @@ export class PqrsDetailComponent implements OnInit {
   addSeguimiento(): void {
     if (!this.puedeGestionarSeguimiento()) return;
     const p = this.pqrs();
-    if (!p || this.pqrsEsTerminal(p)) return;
-    this.svc.crearSeguimiento(p.id, this.segForm.getRawValue()).subscribe(() => {
-      this.snack.open('Seguimiento agregado', 'Cerrar', { duration: 2000 });
-      this.load(p.id);
+    if (!p || (this.pqrsEsTerminal(p) && !this.soloRecogida(p))) return;
+    if (this.segSaving()) return;
+    this.segSaving.set(true);
+    this.svc.crearSeguimiento(p.id, this.segForm.getRawValue()).subscribe({
+      next: () => {
+        this.snack.open('Seguimiento agregado', 'Cerrar', { duration: 2000 });
+        this.segForm.controls.descripcion.setValue('');
+        // Mantener bloqueado hasta que se recargue el historial.
+        this.load(p.id, () => this.segSaving.set(false));
+      },
+      error: (e) => {
+        this.segSaving.set(false);
+        const msg = e?.error?.detail || 'No se pudo agregar el seguimiento';
+        this.snack.open(String(msg), 'Cerrar', { duration: 3500 });
+      },
     });
   }
 
