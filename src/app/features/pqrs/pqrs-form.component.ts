@@ -35,6 +35,74 @@ const TIPOS_PRODUCTO_MOTIVO_OPCIONALES: ReadonlySet<TipoPQRS> = new Set([
   'OTRO',
 ]);
 
+/**
+ * Regla de NO ROTACIÓN por fecha de lote: si los días transcurridos desde la
+ * fecha del lote alcanzan el límite, el motivo de la PQRS pasa a "NO ROTACION".
+ * Productos de la lista PRODUCTOS_NO_ROTACION_45: 45 días; demás productos: 60 días.
+ */
+const MOTIVO_NO_ROTACION = 'NO ROTACION';
+/** Nombres exactos del catálogo (se comparan sin tildes, mayúsculas ni espacios). */
+const PRODUCTOS_NO_ROTACION_45 = [
+  'HARINA DE TRIGO LA NIEVE 20KG',
+  'HARINA DE TRIGO LA NIEVE LEUDANTE 25LB',
+  'HARINA DE TRIGO LA NIEVE LEUDANTE 10KG',
+  'HARINA DE TRIGO LA NIEVE LEUDANTE 20KG',
+  'LA NIEVE PAPEL PANADERIA 12.5KG',
+  'LA NIEVE PAPEL PANADERIA 25KG',
+  'LA NIEVE PAPEL PANADERIA 50KG',
+  'LA NIEVE PAPEL REPOSTERIA 25KG',
+  'LA NIEVE PAPEL REPOSTERIA 50KG',
+  'LA NIEVE POLI PANADERIA 25KG',
+  'LA NIEVE POLI PANADERIA 50KG',
+  'LA NIEVE REPOSTERIA PREMIUM X 25KG',
+  'LA NIEVE REPOSTERIA PREMIUM X 50 KG',
+];
+const DIAS_NO_ROTACION_45 = 45;
+const DIAS_NO_ROTACION_DEFAULT = 60;
+
+/** Mayúsculas y sin tildes, para comparar nombres. */
+function normalizar(texto: string | null | undefined): string {
+  return (texto ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Fecha local en formato YYYY-MM-DD (para el input type="date"). */
+function hoyIso(): string {
+  const d = new Date();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${mm}-${dd}`;
+}
+
+/** Días completos entre la fecha del lote (YYYY-MM-DD) y hoy; null si es inválida. */
+function diasDesdeLote(lote: string | null | undefined): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((lote ?? '').trim());
+  if (!m) return null;
+  const fechaLote = Date.UTC(+m[1], +m[2] - 1, +m[3]);
+  const h = new Date();
+  const hoy = Date.UTC(h.getFullYear(), h.getMonth(), h.getDate());
+  return Math.floor((hoy - fechaLote) / 86_400_000);
+}
+
+/** Clave de comparación: sin tildes, en mayúsculas y sin espacios ("50 KG" = "50KG"). */
+function claveProducto(nombre: string | null | undefined): string {
+  return normalizar(nombre).replace(/\s/g, '');
+}
+
+const CLAVES_NO_ROTACION_45: ReadonlySet<string> = new Set(
+  PRODUCTOS_NO_ROTACION_45.map(claveProducto)
+);
+
+function diasLimiteNoRotacion(nombreProducto: string): number {
+  return CLAVES_NO_ROTACION_45.has(claveProducto(nombreProducto))
+    ? DIAS_NO_ROTACION_45
+    : DIAS_NO_ROTACION_DEFAULT;
+}
+
 @Component({
   selector: 'app-pqrs-form',
   standalone: true,
@@ -171,7 +239,7 @@ const TIPOS_PRODUCTO_MOTIVO_OPCIONALES: ReadonlySet<TipoPQRS> = new Set([
               </div>
               <div class="xl:col-span-3">
                 <label class="label text-xs">Número de lote *</label>
-                <input class="input text-sm" formControlName="lote" />
+                <input type="date" class="input text-sm" formControlName="lote" [max]="hoy" />
               </div>
               <div class="xl:col-span-4">
                 <label class="label text-xs">Comentario del producto</label>
@@ -231,6 +299,7 @@ const TIPOS_PRODUCTO_MOTIVO_OPCIONALES: ReadonlySet<TipoPQRS> = new Set([
 })
 export class PqrsFormComponent implements OnInit {
   protected readonly TIPOS_EVIDENCIA_LABELS = TIPOS_EVIDENCIA_LABELS;
+  protected readonly hoy = hoyIso();
 
   private fb = inject(FormBuilder);
   private pqrs = inject(PqrsService);
@@ -445,6 +514,7 @@ export class PqrsFormComponent implements OnInit {
       }
       return;
     }
+    if (!this.aplicarMotivoNoRotacion()) return;
     this.saving.set(true);
     const data = this.form.getRawValue();
     const payload: any = {
@@ -474,6 +544,49 @@ export class PqrsFormComponent implements OnInit {
       next: (creada) => this.subirFotosProductos(creada),
       error: () => this.saving.set(false),
     });
+  }
+
+  /**
+   * Si algún producto supera el límite de días según su fecha de lote, cambia el
+   * motivo a NO ROTACION y pide confirmación. Devuelve false si no se debe guardar.
+   */
+  private aplicarMotivoNoRotacion(): boolean {
+    const vencidos = this.productos.controls
+      .map((ctrl) => {
+        const nombre = (ctrl.get('nombre_producto')?.value as string) || 'Producto';
+        const dias = diasDesdeLote(ctrl.get('lote')?.value as string);
+        const limite = diasLimiteNoRotacion(nombre);
+        return { nombre, dias, limite };
+      })
+      .filter((p) => p.dias != null && p.dias >= p.limite);
+    if (!vencidos.length) return true;
+
+    const noRotacion = this.inconformidades().find(
+      (i) => normalizar(i.nombre) === MOTIVO_NO_ROTACION
+    );
+    if (!noRotacion) {
+      this.snack.open(
+        'El lote supera los días permitidos, pero no existe el motivo "NO ROTACION". Créalo en Configuración > Motivos.',
+        'Cerrar',
+        { duration: 5000 }
+      );
+      return false;
+    }
+
+    const ctrl = this.form.get('inconformidad_id');
+    if (ctrl?.value === noRotacion.id) return true;
+
+    const detalle = vencidos
+      .map((p) => `• ${p.nombre}: ${p.dias} días (límite ${p.limite})`)
+      .join('\n');
+    const motivoAnterior = this.inconformidadSeleccionada()?.nombre;
+    ctrl?.setValue(noRotacion.id);
+    const ok = confirm(
+      `El motivo cambió a "${noRotacion.nombre}" por la fecha del lote` +
+        (motivoAnterior ? ` (antes: "${motivoAnterior}")` : '') +
+        `:\n\n${detalle}\n\n¿Desea guardar la PQRS con este motivo?`
+    );
+    return ok;
   }
 
   private subirFotosProductos(creada: PQRSDetail): void {
