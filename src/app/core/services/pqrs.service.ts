@@ -86,6 +86,24 @@ export class PqrsService {
     return this.http.post<PQRSDetail>(`${this.api}/pqrs/`, data);
   }
 
+  /**
+   * Crea la PQRS con las fotos obligatorias en una sola petición (todo o nada):
+   * si alguna foto falla, el backend no crea la PQRS ni conserva las fotos.
+   */
+  createConEvidencias(
+    data: any,
+    fotos: { productoIndex: number; tipo: 'NO_CONFORMIDAD' | 'FOTO_LOTE'; file: File }[]
+  ) {
+    const form = new FormData();
+    form.append('data', JSON.stringify(data));
+    form.append(
+      'fotos_meta',
+      JSON.stringify(fotos.map((f) => ({ producto_index: f.productoIndex, tipo: f.tipo })))
+    );
+    fotos.forEach((f) => form.append('fotos', f.file, f.file.name));
+    return this.http.post<PQRSDetail>(`${this.api}/pqrs/con-evidencias`, form);
+  }
+
   detail(id: number) {
     return this.http.get<PQRSDetail>(`${this.api}/pqrs/${id}`);
   }

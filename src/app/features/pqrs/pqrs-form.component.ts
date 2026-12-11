@@ -15,7 +15,6 @@ import {
   Cliente,
   Inconformidad,
   ProductoCatalogo,
-  PQRSDetail,
   TIPOS_EVIDENCIA_LABELS,
   TipoEvidencia,
   TipoPQRS,
@@ -26,6 +25,13 @@ import { P } from '@app/core/permissions';
 import { CatalogoProductosService } from '@app/core/services/catalogo-productos.service';
 import { ClienteService } from '@app/core/services/cliente.service';
 import { PqrsService } from '@app/core/services/pqrs.service';
+import {
+  IMAGE_ACCEPT,
+  MAX_REQUEST_BYTES,
+  MAX_REQUEST_MB,
+  MAX_UPLOAD_MB,
+  validarFotoEvidencia,
+} from '@app/core/utils/upload-validation';
 import { UsuarioService } from '@app/core/services/usuario.service';
 
 /** Tipos donde producto y motivo son opcionales. */
@@ -252,7 +258,7 @@ function diasLimiteNoRotacion(nombreProducto: string): number {
                 <label class="label text-xs">{{ TIPOS_EVIDENCIA_LABELS.NO_CONFORMIDAD }} *</label>
                 <input
                   type="file"
-                  accept="image/*"
+                  [accept]="IMAGE_ACCEPT"
                   class="input-file-pqrs text-sm"
                   (change)="onProductPhoto(i, 'NO_CONFORMIDAD', $event)" />
                 <p *ngIf="fotoProducto(i, 'NO_CONFORMIDAD') as f" class="text-xs text-gray-500 mt-1 truncate">
@@ -263,7 +269,7 @@ function diasLimiteNoRotacion(nombreProducto: string): number {
                 <label class="label text-xs">{{ TIPOS_EVIDENCIA_LABELS.FOTO_LOTE }} *</label>
                 <input
                   type="file"
-                  accept="image/*"
+                  [accept]="IMAGE_ACCEPT"
                   class="input-file-pqrs text-sm"
                   (change)="onProductPhoto(i, 'FOTO_LOTE', $event)" />
                 <p *ngIf="fotoProducto(i, 'FOTO_LOTE') as f" class="text-xs text-gray-500 mt-1 truncate">
@@ -283,6 +289,9 @@ function diasLimiteNoRotacion(nombreProducto: string): number {
             </p>
             <p *ngIf="submitted() && !productosFotosCompletas()" class="text-xs text-danger mt-2">
               Cada producto debe tener las 2 fotos obligatorias: por no conformidad y foto del lote.
+            </p>
+            <p class="text-xs text-gray-400 mt-1">
+              Fotos en JPG, JPEG, PNG, GIF o WEBP de máximo {{ MAX_UPLOAD_MB }} MB cada una.
             </p>
           </div>
         </div>
@@ -326,6 +335,8 @@ export class PqrsFormComponent implements OnInit {
   protected clienteLabel = signal('');
   protected fotosPorProducto = signal<Record<string, Partial<Record<TipoEvidencia, File>>>>({});
   protected saving = signal(false);
+  protected readonly IMAGE_ACCEPT = IMAGE_ACCEPT;
+  protected readonly MAX_UPLOAD_MB = MAX_UPLOAD_MB;
   protected submitted = signal(false);
   protected categorias = signal<CategoriaProducto[]>([]);
   /** Opciones de producto por fila (clave = rowId del FormGroup). */
@@ -453,6 +464,17 @@ export class PqrsFormComponent implements OnInit {
     const file = input.files?.[0];
     const rowId = this.productos.at(i).get('rowId')?.value as string;
     if (!rowId || !file) return;
+    const error = validarFotoEvidencia(file);
+    if (error) {
+      input.value = '';
+      this.fotosPorProducto.update((m) => {
+        const actual = { ...(m[rowId] || {}) };
+        delete actual[tipo];
+        return { ...m, [rowId]: actual };
+      });
+      this.snack.open(error, 'Cerrar', { duration: 5000 });
+      return;
+    }
     this.fotosPorProducto.update((m) => ({
       ...m,
       [rowId]: { ...(m[rowId] || {}), [tipo]: file },
@@ -540,10 +562,53 @@ export class PqrsFormComponent implements OnInit {
       delete payload.vendedor_id;
     }
 
-    this.pqrs.create(payload).subscribe({
-      next: (creada) => this.subirFotosProductos(creada),
-      error: () => this.saving.set(false),
+    const fotos = this.fotosParaEnviar();
+    const totalBytes = fotos.reduce((acc, f) => acc + f.file.size, 0);
+    if (totalBytes > MAX_REQUEST_BYTES) {
+      this.saving.set(false);
+      this.snack.open(
+        `Las fotos suman ${(totalBytes / 1024 / 1024).toFixed(1)} MB y superan el máximo de ` +
+          `${MAX_REQUEST_MB} MB por PQRS. Reduce el tamaño de algunas fotos.`,
+        'Cerrar',
+        { duration: 6000 }
+      );
+      return;
+    }
+
+    // Todo o nada: el backend solo crea la PQRS si todas las fotos se guardan.
+    this.pqrs.createConEvidencias(payload, fotos).subscribe({
+      next: (creada) => this.finalize(creada.id),
+      error: (e) => {
+        this.saving.set(false);
+        if (e?.status === 413) {
+          this.snack.open(
+            'Las fotos son demasiado pesadas. La PQRS no fue creada; reduce su tamaño e intenta de nuevo.',
+            'Cerrar',
+            { duration: 6000 }
+          );
+        } else if (e?.status === 0 || e?.status >= 500) {
+          this.snack.open(
+            'No se pudieron subir las fotos. La PQRS no fue creada; intenta de nuevo.',
+            'Cerrar',
+            { duration: 6000 }
+          );
+        }
+        // Otros errores (400/415/422) ya los muestra el interceptor con el detalle del backend.
+      },
     });
+  }
+
+  /** Fotos de cada producto, en el mismo orden de la lista de productos. */
+  private fotosParaEnviar(): { productoIndex: number; tipo: TipoEvidencia; file: File }[] {
+    const fotosMap = this.fotosPorProducto();
+    const fotos: { productoIndex: number; tipo: TipoEvidencia; file: File }[] = [];
+    this.productos.controls.forEach((ctrl, idx) => {
+      const rowId = ctrl.get('rowId')?.value as string;
+      const f = fotosMap[rowId];
+      if (f?.NO_CONFORMIDAD) fotos.push({ productoIndex: idx, tipo: 'NO_CONFORMIDAD', file: f.NO_CONFORMIDAD });
+      if (f?.FOTO_LOTE) fotos.push({ productoIndex: idx, tipo: 'FOTO_LOTE', file: f.FOTO_LOTE });
+    });
+    return fotos;
   }
 
   /**
@@ -587,73 +652,6 @@ export class PqrsFormComponent implements OnInit {
         `:\n\n${detalle}\n\n¿Desea guardar la PQRS con este motivo?`
     );
     return ok;
-  }
-
-  private subirFotosProductos(creada: PQRSDetail): void {
-    const fotosMap = this.fotosPorProducto();
-    const uploads: { productoId: number; tipo: TipoEvidencia; file: File }[] = [];
-
-    this.productos.controls.forEach((ctrl, idx) => {
-      const rowId = ctrl.get('rowId')?.value as string;
-      const prod = creada.productos[idx];
-      const fotos = fotosMap[rowId];
-      if (!prod?.id || !fotos) return;
-      if (fotos.NO_CONFORMIDAD) {
-        uploads.push({ productoId: prod.id, tipo: 'NO_CONFORMIDAD', file: fotos.NO_CONFORMIDAD });
-      }
-      if (fotos.FOTO_LOTE) {
-        uploads.push({ productoId: prod.id, tipo: 'FOTO_LOTE', file: fotos.FOTO_LOTE });
-      }
-    });
-
-    if (!uploads.length) {
-      // Sin productos (tipos opcionales) o sin fotos pendientes → notificar/finalizar.
-      if (!this.productos.length) {
-        this.finalize(creada.id);
-        return;
-      }
-      this.saving.set(false);
-      this.snack.open('No se pudieron asociar las fotos a los productos.', 'Cerrar', { duration: 3500 });
-      return;
-    }
-
-    let remaining = uploads.length;
-    let failed = false;
-    uploads.forEach(({ productoId, tipo, file }) => {
-      this.pqrs.subirEvidencia(creada.id, file, {
-        productoPqrsId: productoId,
-        tipo,
-        cargaInicial: true,
-      }).subscribe({
-        next: () => {
-          if (--remaining === 0) {
-            if (failed) {
-              this.saving.set(false);
-              this.snack.open(
-                'PQRS creada, pero faltaron fotos por subir. Complétalas en el detalle.',
-                'Cerrar',
-                { duration: 4000 }
-              );
-              this.router.navigate(['/pqrs', creada.id]);
-            } else {
-              this.finalize(creada.id);
-            }
-          }
-        },
-        error: () => {
-          failed = true;
-          if (--remaining === 0) {
-            this.saving.set(false);
-            this.snack.open(
-              'PQRS creada, pero hubo error al subir fotos. Complétalas en el detalle.',
-              'Cerrar',
-              { duration: 4000 }
-            );
-            this.router.navigate(['/pqrs', creada.id]);
-          }
-        },
-      });
-    });
   }
 
   private finalize(id: number): void {

@@ -11,6 +11,7 @@ import { environment } from '@env/environment';
 import { AuthService } from '@app/core/services/auth.service';
 import { PqrsService } from '@app/core/services/pqrs.service';
 import { UsuarioService } from '@app/core/services/usuario.service';
+import { IMAGE_ACCEPT, validarFotoEvidencia } from '@app/core/utils/upload-validation';
 import { Inconformidad, PQRSDetail, TIPOS_EVIDENCIA_LABELS, TipoEvidencia, TipoPQRS, Usuario, CategoriaProducto, ProductoCatalogo } from '@app/core/models/api.models';
 import { P } from '@app/core/permissions';
 import { CatalogoProductosService } from '@app/core/services/catalogo-productos.service';
@@ -436,7 +437,7 @@ const emptyNuevoProducto = (): ProductoDraft => ({
                   {{ evidenciaProducto(prod, tipo) ? 'Reemplazar foto' : 'Subir foto' }}
                   <input
                     type="file"
-                    accept="image/*"
+                    [accept]="IMAGE_ACCEPT"
                     hidden
                     (change)="subirEvidenciaProducto($event, prod.id!, tipo)" />
                 </label>
@@ -662,6 +663,7 @@ const emptyNuevoProducto = (): ProductoDraft => ({
 export class PqrsDetailComponent implements OnInit {
   protected readonly TIPOS_EVIDENCIA_LABELS = TIPOS_EVIDENCIA_LABELS;
   protected readonly tiposEvidencia: TipoEvidencia[] = ['NO_CONFORMIDAD', 'FOTO_LOTE'];
+  protected readonly IMAGE_ACCEPT = IMAGE_ACCEPT;
 
   private route = inject(ActivatedRoute);
   private svc = inject(PqrsService);
@@ -1215,6 +1217,12 @@ export class PqrsDetailComponent implements OnInit {
     const input = e.target as HTMLInputElement;
     if (!p || !input.files?.length) return;
 
+    const error = validarFotoEvidencia(input.files[0]);
+    if (error) {
+      input.value = '';
+      this.snack.open(error, 'Cerrar', { duration: 5000 });
+      return;
+    }
     this.pqrsServiceSubir(p.id, input.files[0], productoId, tipo);
     input.value = '';
   }
