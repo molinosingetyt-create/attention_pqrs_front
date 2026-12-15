@@ -21,6 +21,27 @@ function extension(nombre: string): string {
   return i >= 0 ? nombre.slice(i).toLowerCase() : '';
 }
 
+/**
+ * Peso máximo de la foto original elegida en el celular. Se optimiza antes de
+ * subirla (ver optimizar-foto.ts), así que puede superar MAX_UPLOAD_MB.
+ */
+export const MAX_ORIGINAL_MB = 40;
+
+/** Valida la foto recién elegida (antes de optimizarla): tipo y peso razonable. */
+export function validarFotoOriginal(file: File): string | null {
+  if (!IMAGE_EXTENSIONS.includes(extension(file.name))) {
+    return `"${file.name}" no es una imagen permitida. Usa JPG, JPEG, PNG, GIF o WEBP.`;
+  }
+  if (file.size === 0) {
+    return `"${file.name}" está vacío.`;
+  }
+  if (file.size > MAX_ORIGINAL_MB * 1024 * 1024) {
+    const mb = (file.size / 1024 / 1024).toFixed(1);
+    return `"${file.name}" pesa ${mb} MB y supera el máximo de ${MAX_ORIGINAL_MB} MB.`;
+  }
+  return null;
+}
+
 /** Devuelve un mensaje de error si la foto no es válida, o null si está bien. */
 export function validarFotoEvidencia(file: File): string | null {
   if (!IMAGE_EXTENSIONS.includes(extension(file.name))) {

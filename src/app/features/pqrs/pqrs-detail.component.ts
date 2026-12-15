@@ -11,7 +11,12 @@ import { environment } from '@env/environment';
 import { AuthService } from '@app/core/services/auth.service';
 import { PqrsService } from '@app/core/services/pqrs.service';
 import { UsuarioService } from '@app/core/services/usuario.service';
-import { IMAGE_ACCEPT, validarFotoEvidencia } from '@app/core/utils/upload-validation';
+import {
+  IMAGE_ACCEPT,
+  validarFotoEvidencia,
+  validarFotoOriginal,
+} from '@app/core/utils/upload-validation';
+import { optimizarFoto } from '@app/core/utils/optimizar-foto';
 import { Inconformidad, PQRSDetail, TIPOS_EVIDENCIA_LABELS, TipoEvidencia, TipoPQRS, Usuario, CategoriaProducto, ProductoCatalogo } from '@app/core/models/api.models';
 import { P } from '@app/core/permissions';
 import { CatalogoProductosService } from '@app/core/services/catalogo-productos.service';
@@ -1210,21 +1215,29 @@ export class PqrsDetailComponent implements OnInit {
     });
   }
 
-  subirEvidenciaProducto(e: Event, productoId: number, tipo: TipoEvidencia): void {
+  async subirEvidenciaProducto(e: Event, productoId: number, tipo: TipoEvidencia): Promise<void> {
     if (!this.puedeSubirEvidencia()) return;
     const p = this.pqrs();
     if (p && this.pqrsEsTerminal(p)) return;
     const input = e.target as HTMLInputElement;
     if (!p || !input.files?.length) return;
+    const original = input.files[0];
+    input.value = '';
 
-    const error = validarFotoEvidencia(input.files[0]);
+    const errorOriginal = validarFotoOriginal(original);
+    if (errorOriginal) {
+      this.snack.open(errorOriginal, 'Cerrar', { duration: 5000 });
+      return;
+    }
+    this.snack.open('Optimizando foto…', undefined, { duration: 10000 });
+    const file = await optimizarFoto(original);
+    this.snack.dismiss();
+    const error = validarFotoEvidencia(file);
     if (error) {
-      input.value = '';
       this.snack.open(error, 'Cerrar', { duration: 5000 });
       return;
     }
-    this.pqrsServiceSubir(p.id, input.files[0], productoId, tipo);
-    input.value = '';
+    this.pqrsServiceSubir(p.id, file, productoId, tipo);
   }
 
   private pqrsServiceSubir(pqrsId: number, file: File, productoId: number, tipo: TipoEvidencia): void {

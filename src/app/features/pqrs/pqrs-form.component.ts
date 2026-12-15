@@ -35,7 +35,9 @@ import {
   MAX_REQUEST_MB,
   MAX_UPLOAD_MB,
   validarFotoEvidencia,
+  validarFotoOriginal,
 } from '@app/core/utils/upload-validation';
+import { optimizarFoto } from '@app/core/utils/optimizar-foto';
 import { UsuarioService } from '@app/core/services/usuario.service';
 
 /** Tipos donde producto y motivo son opcionales. */
@@ -282,8 +284,12 @@ function diasLimiteNoRotacion(nombreProducto: string): number {
                   [accept]="IMAGE_ACCEPT"
                   class="input-file-pqrs text-sm"
                   (change)="onProductPhoto(i, 'NO_CONFORMIDAD', $event)" />
-                <p *ngIf="fotoProducto(i, 'NO_CONFORMIDAD') as f" class="text-xs text-gray-500 mt-1 truncate">
-                  {{ f.name }}
+                <p *ngIf="optimizandoFoto(i, 'NO_CONFORMIDAD')" class="text-xs text-gray-500 mt-1">
+                  Optimizando foto…
+                </p>
+                <p *ngIf="!optimizandoFoto(i, 'NO_CONFORMIDAD') && fotoProducto(i, 'NO_CONFORMIDAD') as f"
+                   class="text-xs text-gray-500 mt-1 truncate">
+                  {{ f.name }} · {{ pesoFoto(f) }}
                 </p>
               </div>
               <div class="xl:col-span-6">
@@ -293,8 +299,12 @@ function diasLimiteNoRotacion(nombreProducto: string): number {
                   [accept]="IMAGE_ACCEPT"
                   class="input-file-pqrs text-sm"
                   (change)="onProductPhoto(i, 'FOTO_LOTE', $event)" />
-                <p *ngIf="fotoProducto(i, 'FOTO_LOTE') as f" class="text-xs text-gray-500 mt-1 truncate">
-                  {{ f.name }}
+                <p *ngIf="optimizandoFoto(i, 'FOTO_LOTE')" class="text-xs text-gray-500 mt-1">
+                  Optimizando foto…
+                </p>
+                <p *ngIf="!optimizandoFoto(i, 'FOTO_LOTE') && fotoProducto(i, 'FOTO_LOTE') as f"
+                   class="text-xs text-gray-500 mt-1 truncate">
+                  {{ f.name }} · {{ pesoFoto(f) }}
                 </p>
               </div>
               <div class="xl:col-span-12 flex justify-end">
@@ -319,7 +329,7 @@ function diasLimiteNoRotacion(nombreProducto: string): number {
 
         <div class="flex flex-wrap justify-end gap-2">
           <a routerLink="/pqrs" class="btn-secondary">Cancelar</a>
-          <button type="submit" class="btn-primary" [disabled]="form.invalid || saving()">
+          <button type="submit" class="btn-primary" [disabled]="form.invalid || saving() || optimizando().size > 0">
             Crear PQRS
           </button>
         </div>
@@ -340,6 +350,8 @@ export class PqrsFormComponent implements OnInit {
   private router = inject(Router);
   private snack = inject(MatSnackBar);
   private dialog = inject(MatDialog);
+  /** Fotos que se están optimizando (clave `${rowId}:${tipo}`). */
+  protected optimizando = signal<Set<string>>(new Set());
 
   protected inconformidades = signal<Inconformidad[]>([]);
   /** Lista plana: solo nombre en el desplegable; descripción vía tooltip (title) y texto bajo el select. */
@@ -481,31 +493,63 @@ export class PqrsFormComponent implements OnInit {
     this.productos.removeAt(i);
   }
 
-  onProductPhoto(i: number, tipo: TipoEvidencia, e: Event): void {
+  async onProductPhoto(i: number, tipo: TipoEvidencia, e: Event): Promise<void> {
     const input = e.target as HTMLInputElement;
-    const file = input.files?.[0];
+    const original = input.files?.[0];
     const rowId = this.productos.at(i).get('rowId')?.value as string;
-    if (!rowId || !file) return;
-    const error = validarFotoEvidencia(file);
-    if (error) {
-      input.value = '';
+    if (!rowId || !original) return;
+
+    const quitarFoto = () =>
       this.fotosPorProducto.update((m) => {
         const actual = { ...(m[rowId] || {}) };
         delete actual[tipo];
         return { ...m, [rowId]: actual };
       });
+    const rechazar = (error: string, file: File) => {
+      input.value = '';
+      quitarFoto();
       this.mostrarError(
         'Foto no válida',
         error,
         [`Tipo detectado: ${file.type || 'desconocido'} · Peso: ${mb(file.size)}`],
         `Formatos permitidos: JPG, JPEG, PNG, GIF o WEBP, de máximo ${MAX_UPLOAD_MB} MB cada una.`
       );
-      return;
+    };
+
+    const errorOriginal = validarFotoOriginal(original);
+    if (errorOriginal) return rechazar(errorOriginal, original);
+
+    const clave = `${rowId}:${tipo}`;
+    this.optimizando.update((s) => new Set(s).add(clave));
+    let file: File;
+    try {
+      file = await optimizarFoto(original);
+    } finally {
+      this.optimizando.update((s) => {
+        const n = new Set(s);
+        n.delete(clave);
+        return n;
+      });
     }
+    // El producto pudo eliminarse mientras se optimizaba la foto.
+    if (!this.productos.controls.some((c) => c.get('rowId')?.value === rowId)) return;
+
+    const error = validarFotoEvidencia(file);
+    if (error) return rechazar(error, file);
+
     this.fotosPorProducto.update((m) => ({
       ...m,
       [rowId]: { ...(m[rowId] || {}), [tipo]: file },
     }));
+  }
+
+  optimizandoFoto(i: number, tipo: TipoEvidencia): boolean {
+    const rowId = this.productos.at(i).get('rowId')?.value as string | undefined;
+    return !!rowId && this.optimizando().has(`${rowId}:${tipo}`);
+  }
+
+  protected pesoFoto(f: File): string {
+    return mb(f.size);
   }
 
   fotoProducto(i: number, tipo: TipoEvidencia): File | null {

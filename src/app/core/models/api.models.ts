@@ -85,6 +85,8 @@ export interface Cliente {
   ciudad?: string | null;
   activo?: boolean;
   vendedor_asignado_id?: number | null;
+  /** Vendedores adicionales que también pueden ver el cliente y crearle PQRS. */
+  vendedores_compartidos_ids?: number[];
   sede_id?: number | null;
 }
 

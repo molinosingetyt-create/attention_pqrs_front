@@ -1,4 +1,4 @@
-import { Component, OnInit, inject, signal } from '@angular/core';
+import { Component, OnInit, computed, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
@@ -81,6 +81,39 @@ import { P } from '@app/core/permissions';
           </select>
         </div>
 
+        <div *ngIf="puedeAsignarVendedor()" class="sm:col-span-2">
+          <label class="label">Compartir con otros vendedores</label>
+          <p class="text-xs text-gray-500 mb-2">
+            Los vendedores marcados también podrán ver este cliente y crearle PQRS.
+          </p>
+          <input
+            class="input mb-2"
+            placeholder="Buscar vendedor…"
+            [value]="filtroCompartir()"
+            (input)="filtroCompartir.set($any($event.target).value)"
+          />
+          <div class="border rounded-lg max-h-56 overflow-y-auto divide-y">
+            <label
+              *ngFor="let v of vendedoresParaCompartir()"
+              class="flex items-center gap-2 px-3 py-2 text-sm cursor-pointer hover:bg-gray-50"
+            >
+              <input
+                type="checkbox"
+                class="input-checkbox-rounded"
+                [checked]="compartidos().has(v.id)"
+                (change)="toggleCompartido(v.id, $any($event.target).checked)"
+              />
+              <span>{{ v.nombre }} · {{ v.email }}</span>
+            </label>
+            <p *ngIf="!vendedoresParaCompartir().length" class="px-3 py-2 text-sm text-gray-500">
+              No hay vendedores para mostrar.
+            </p>
+          </div>
+          <p class="text-xs text-gray-500 mt-1">
+            {{ compartidos().size }} vendedor(es) seleccionado(s) además del asignado.
+          </p>
+        </div>
+
         <div *ngIf="puedeActivarCliente() && id()" class="sm:col-span-2 flex items-center gap-2">
           <input type="checkbox" id="activo" formControlName="activo" class="input-checkbox-rounded" />
           <label for="activo" class="text-sm text-gray-700">Cliente activo (desmarcar para deshabilitar)</label>
@@ -108,6 +141,28 @@ export class ClienteFormComponent implements OnInit {
   protected id = signal<number | null>(null);
   protected saving = signal(false);
   protected vendedores = signal<Usuario[]>([]);
+  protected compartidos = signal<Set<number>>(new Set());
+  protected filtroCompartir = signal('');
+  private asignadoId = signal<number | null>(null);
+
+  /** Vendedores que se pueden marcar (sin el asignado, que ya tiene acceso). */
+  protected vendedoresParaCompartir = computed(() => {
+    const f = this.filtroCompartir().trim().toLowerCase();
+    return this.vendedores().filter(
+      (v) =>
+        v.id !== this.asignadoId() &&
+        (!f || v.nombre.toLowerCase().includes(f) || v.email.toLowerCase().includes(f))
+    );
+  });
+
+  protected toggleCompartido(id: number, marcado: boolean): void {
+    this.compartidos.update((s) => {
+      const n = new Set(s);
+      if (marcado) n.add(id);
+      else n.delete(id);
+      return n;
+    });
+  }
 
   protected puedeAsignarVendedor = (): boolean =>
     this.auth.can(P.CLIENTES_ASIGNAR_VENDEDOR);
@@ -126,6 +181,10 @@ export class ClienteFormComponent implements OnInit {
   });
 
   ngOnInit(): void {
+    this.form.get('vendedor_asignado_id')?.valueChanges.subscribe((id) => {
+      this.asignadoId.set(id ?? null);
+      if (id != null) this.toggleCompartido(id, false);
+    });
     if (this.puedeAsignarVendedor()) {
       this.usuarios.vendedores().subscribe({
         next: (list) => this.vendedores.set(list),
@@ -151,6 +210,7 @@ export class ClienteFormComponent implements OnInit {
           vendedor_asignado_id: c.vendedor_asignado_id ?? null,
           activo: c.activo !== false,
         });
+        this.compartidos.set(new Set(c.vendedores_compartidos_ids ?? []));
       });
     }
   }
@@ -171,6 +231,9 @@ export class ClienteFormComponent implements OnInit {
       delete raw['vendedor_asignado_id'];
     } else if (!this.id() && raw['vendedor_asignado_id'] == null) {
       delete raw['vendedor_asignado_id'];
+    }
+    if (this.puedeAsignarVendedor()) {
+      raw['vendedores_compartidos_ids'] = [...this.compartidos()];
     }
     if (!this.puedeActivarCliente() || !this.id()) {
       delete raw['activo'];
