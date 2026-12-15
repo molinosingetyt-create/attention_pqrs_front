@@ -10,6 +10,10 @@ import {
 } from '@angular/forms';
 import { MatIconModule } from '@angular/material/icon';
 import { MatSnackBar } from '@angular/material/snack-bar';
+import { MatDialog } from '@angular/material/dialog';
+import { HttpErrorResponse } from '@angular/common/http';
+import { Observable, of } from 'rxjs';
+import { abrirAviso } from '@app/shared/components/aviso-dialog.component';
 import {
   CategoriaProducto,
   Cliente,
@@ -65,6 +69,23 @@ const PRODUCTOS_NO_ROTACION_45 = [
 ];
 const DIAS_NO_ROTACION_45 = 45;
 const DIAS_NO_ROTACION_DEFAULT = 60;
+
+function mb(bytes: number): string {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** Mensaje legible del backend (detail string o lista de errores de validación). */
+function detalleError(e: HttpErrorResponse): string {
+  const detail = e?.error?.detail;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((d: any) => d?.msg)
+      .filter(Boolean)
+      .join('. ');
+  }
+  return '';
+}
 
 /** Mayúsculas y sin tildes, para comparar nombres. */
 function normalizar(texto: string | null | undefined): string {
@@ -318,6 +339,7 @@ export class PqrsFormComponent implements OnInit {
   private auth = inject(AuthService);
   private router = inject(Router);
   private snack = inject(MatSnackBar);
+  private dialog = inject(MatDialog);
 
   protected inconformidades = signal<Inconformidad[]>([]);
   /** Lista plana: solo nombre en el desplegable; descripción vía tooltip (title) y texto bajo el select. */
@@ -472,7 +494,12 @@ export class PqrsFormComponent implements OnInit {
         delete actual[tipo];
         return { ...m, [rowId]: actual };
       });
-      this.snack.open(error, 'Cerrar', { duration: 5000 });
+      this.mostrarError(
+        'Foto no válida',
+        error,
+        [`Tipo detectado: ${file.type || 'desconocido'} · Peso: ${mb(file.size)}`],
+        `Formatos permitidos: JPG, JPEG, PNG, GIF o WEBP, de máximo ${MAX_UPLOAD_MB} MB cada una.`
+      );
       return;
     }
     this.fotosPorProducto.update((m) => ({
@@ -536,8 +563,52 @@ export class PqrsFormComponent implements OnInit {
       }
       return;
     }
-    if (!this.aplicarMotivoNoRotacion()) return;
+    const fotos = this.fotosParaEnviar();
+    const invalidas = fotos
+      .map((f) => validarFotoEvidencia(f.file))
+      .filter((e): e is string => !!e);
+    if (invalidas.length) {
+      this.mostrarError(
+        'Fotos no válidas',
+        'Corrige estas fotos antes de crear la PQRS:',
+        invalidas
+      );
+      return;
+    }
+    const totalBytes = fotos.reduce((acc, f) => acc + f.file.size, 0);
+    if (totalBytes > MAX_REQUEST_BYTES) {
+      this.mostrarError(
+        'Las fotos pesan demasiado',
+        `Las fotos suman ${mb(totalBytes)} y superan el máximo de ${MAX_REQUEST_MB} MB por PQRS. ` +
+          'Reduce el tamaño de algunas fotos.',
+        this.describirFotos(fotos)
+      );
+      return;
+    }
+
     this.saving.set(true);
+    this.aplicarMotivoNoRotacion().subscribe((ok) => {
+      if (!ok) {
+        this.saving.set(false);
+        return;
+      }
+      this.verificarFotosLegibles(fotos).then((ilegibles) => {
+        if (ilegibles.length) {
+          this.saving.set(false);
+          this.mostrarError(
+            'No se pueden leer algunas fotos',
+            'Estas fotos se movieron, se borraron o se modificaron después de elegirlas. ' +
+              'Vuelve a seleccionarlas e intenta de nuevo:',
+            ilegibles
+          );
+          return;
+        }
+        this.enviar(fotos);
+      });
+    });
+  }
+
+  private enviar(fotos: { productoIndex: number; tipo: TipoEvidencia; file: File }[]): void {
     const data = this.form.getRawValue();
     const payload: any = {
       ...data,
@@ -562,40 +633,127 @@ export class PqrsFormComponent implements OnInit {
       delete payload.vendedor_id;
     }
 
-    const fotos = this.fotosParaEnviar();
-    const totalBytes = fotos.reduce((acc, f) => acc + f.file.size, 0);
-    if (totalBytes > MAX_REQUEST_BYTES) {
-      this.saving.set(false);
-      this.snack.open(
-        `Las fotos suman ${(totalBytes / 1024 / 1024).toFixed(1)} MB y superan el máximo de ` +
-          `${MAX_REQUEST_MB} MB por PQRS. Reduce el tamaño de algunas fotos.`,
-        'Cerrar',
-        { duration: 6000 }
-      );
-      return;
-    }
-
     // Todo o nada: el backend solo crea la PQRS si todas las fotos se guardan.
     this.pqrs.createConEvidencias(payload, fotos).subscribe({
       next: (creada) => this.finalize(creada.id),
-      error: (e) => {
+      error: (e: HttpErrorResponse) => {
         this.saving.set(false);
-        if (e?.status === 413) {
-          this.snack.open(
-            'Las fotos son demasiado pesadas. La PQRS no fue creada; reduce su tamaño e intenta de nuevo.',
-            'Cerrar',
-            { duration: 6000 }
-          );
-        } else if (e?.status === 0 || e?.status >= 500) {
-          this.snack.open(
-            'No se pudieron subir las fotos. La PQRS no fue creada; intenta de nuevo.',
-            'Cerrar',
-            { duration: 6000 }
-          );
-        }
-        // Otros errores (400/415/422) ya los muestra el interceptor con el detalle del backend.
+        this.mostrarErrorCreacion(e, fotos);
       },
     });
+  }
+
+  /** Modal con la causa concreta del fallo al crear la PQRS con sus fotos. */
+  private mostrarErrorCreacion(
+    e: HttpErrorResponse,
+    fotos: { productoIndex: number; tipo: TipoEvidencia; file: File }[]
+  ): void {
+    const detalleBackend = detalleError(e);
+    const listaFotos = this.describirFotos(fotos);
+    const nota = 'La PQRS no fue creada. Tus datos siguen en el formulario.';
+
+    if (e.status === 401) {
+      abrirAviso(this.dialog, {
+        tipo: 'warning',
+        titulo: 'Tu sesión expiró',
+        mensaje:
+          'La PQRS no se guardó porque tu sesión venció mientras diligenciabas el formulario.\n\n' +
+          'Para no perder lo que escribiste: abre la aplicación en otra pestaña, inicia sesión y ' +
+          'vuelve a esta pestaña para pulsar "Crear PQRS" de nuevo.',
+        aceptarTexto: 'Ir al inicio de sesión',
+        cancelarTexto: 'Quedarme aquí',
+      }).subscribe((irLogin) => {
+        if (irLogin) {
+          this.auth.logout();
+          this.router.navigate(['/login']);
+        }
+      });
+      return;
+    }
+    if (e.status === 403) {
+      this.mostrarError('Sin permisos', detalleBackend || 'No tienes permiso para crear PQRS.', [], nota);
+      return;
+    }
+    if (e.status === 413) {
+      this.mostrarError(
+        'Fotos demasiado pesadas',
+        (detalleBackend || 'El servidor rechazó las fotos por su tamaño.') +
+          ` Cada foto debe pesar máximo ${MAX_UPLOAD_MB} MB. Fotos enviadas:`,
+        listaFotos,
+        nota
+      );
+      return;
+    }
+    if (e.status === 415) {
+      this.mostrarError(
+        'Tipo de imagen no permitido',
+        (detalleBackend || 'Alguna foto tiene un formato no permitido.') +
+          ' Usa JPG, JPEG, PNG, GIF o WEBP. Fotos enviadas:',
+        listaFotos,
+        nota
+      );
+      return;
+    }
+    if (e.status === 0) {
+      this.mostrarError(
+        'No se pudo enviar la PQRS',
+        'La conexión con el servidor se interrumpió antes de terminar de subir las fotos. ' +
+          'Causas posibles: conexión a internet inestable o lenta, el envío tardó demasiado, ' +
+          'o alguna foto se modificó o movió después de elegirla. Fotos enviadas:',
+        listaFotos,
+        nota + ' Revisa tu conexión e intenta de nuevo; si persiste, vuelve a seleccionar las fotos.'
+      );
+      return;
+    }
+    if (e.status >= 500) {
+      this.mostrarError(
+        'Error del servidor',
+        (detalleBackend || 'El servidor no pudo guardar la PQRS ni sus fotos.') +
+          ` (código ${e.status}). Fotos enviadas:`,
+        listaFotos,
+        nota + ' Si el problema persiste, comunícate con soporte con esta información.'
+      );
+      return;
+    }
+    this.mostrarError(
+      'Revisa los datos',
+      detalleBackend || `El servidor rechazó la solicitud (código ${e.status}).`,
+      [],
+      nota
+    );
+  }
+
+  private mostrarError(titulo: string, mensaje: string, detalle: string[] = [], nota?: string): void {
+    abrirAviso(this.dialog, { tipo: 'error', titulo, mensaje, detalle, nota }).subscribe();
+  }
+
+  private describirFotos(
+    fotos: { productoIndex: number; tipo: TipoEvidencia; file: File }[]
+  ): string[] {
+    return fotos.map((f) => {
+      const tipoArchivo = f.file.type || 'tipo desconocido';
+      return (
+        `Producto ${f.productoIndex + 1} · ${TIPOS_EVIDENCIA_LABELS[f.tipo]}: ` +
+        `${f.file.name} — ${mb(f.file.size)} (${tipoArchivo})`
+      );
+    });
+  }
+
+  /** Detecta fotos que el navegador ya no puede leer (movidas, borradas o modificadas). */
+  private async verificarFotosLegibles(
+    fotos: { productoIndex: number; tipo: TipoEvidencia; file: File }[]
+  ): Promise<string[]> {
+    const ilegibles: string[] = [];
+    for (const f of fotos) {
+      try {
+        await f.file.slice(0, 1).arrayBuffer();
+      } catch {
+        ilegibles.push(
+          `Producto ${f.productoIndex + 1} · ${TIPOS_EVIDENCIA_LABELS[f.tipo]}: ${f.file.name}`
+        );
+      }
+    }
+    return ilegibles;
   }
 
   /** Fotos de cada producto, en el mismo orden de la lista de productos. */
@@ -615,7 +773,7 @@ export class PqrsFormComponent implements OnInit {
    * Si algún producto supera el límite de días según su fecha de lote, cambia el
    * motivo a NO ROTACION y pide confirmación. Devuelve false si no se debe guardar.
    */
-  private aplicarMotivoNoRotacion(): boolean {
+  private aplicarMotivoNoRotacion(): Observable<boolean> {
     const vencidos = this.productos.controls
       .map((ctrl) => {
         const nombre = (ctrl.get('nombre_producto')?.value as string) || 'Producto';
@@ -624,34 +782,43 @@ export class PqrsFormComponent implements OnInit {
         return { nombre, dias, limite };
       })
       .filter((p) => p.dias != null && p.dias >= p.limite);
-    if (!vencidos.length) return true;
+    if (!vencidos.length) return of(true);
 
     const noRotacion = this.inconformidades().find(
       (i) => normalizar(i.nombre) === MOTIVO_NO_ROTACION
     );
     if (!noRotacion) {
-      this.snack.open(
-        'El lote supera los días permitidos, pero no existe el motivo "NO ROTACION". Créalo en Configuración > Motivos.',
-        'Cerrar',
-        { duration: 5000 }
+      this.mostrarError(
+        'Falta el motivo "NO ROTACION"',
+        'El lote supera los días permitidos, pero no existe el motivo "NO ROTACION". ' +
+          'Créalo en Configuración > Motivos.'
       );
-      return false;
+      return of(false);
     }
 
     const ctrl = this.form.get('inconformidad_id');
-    if (ctrl?.value === noRotacion.id) return true;
+    if (ctrl?.value === noRotacion.id) return of(true);
 
-    const detalle = vencidos
-      .map((p) => `• ${p.nombre}: ${p.dias} días (límite ${p.limite})`)
-      .join('\n');
     const motivoAnterior = this.inconformidadSeleccionada()?.nombre;
-    ctrl?.setValue(noRotacion.id);
-    const ok = confirm(
-      `El motivo cambió a "${noRotacion.nombre}" por la fecha del lote` +
-        (motivoAnterior ? ` (antes: "${motivoAnterior}")` : '') +
-        `:\n\n${detalle}\n\n¿Desea guardar la PQRS con este motivo?`
-    );
-    return ok;
+    return new Observable<boolean>((sub) => {
+      abrirAviso(this.dialog, {
+        tipo: 'warning',
+        titulo: 'Cambio de motivo por fecha del lote',
+        mensaje:
+          `El motivo cambiará a "${noRotacion.nombre}"` +
+          (motivoAnterior ? ` (antes: "${motivoAnterior}")` : '') +
+          ' porque estos productos superan los días permitidos desde su lote:',
+        detalle: vencidos.map((p) => `${p.nombre}: ${p.dias} días (límite ${p.limite})`),
+        nota: 'Si la fecha del lote está mal, cancela y corrígela antes de guardar.',
+        aceptarTexto: 'Guardar con este motivo',
+        cancelarTexto: 'Cancelar',
+      }).subscribe((ok) => {
+        // Solo se cambia el motivo si el usuario acepta; al cancelar queda el que eligió.
+        if (ok) ctrl?.setValue(noRotacion.id);
+        sub.next(ok);
+        sub.complete();
+      });
+    });
   }
 
   private finalize(id: number): void {

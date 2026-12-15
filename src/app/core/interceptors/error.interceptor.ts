@@ -1,5 +1,6 @@
 import { Injectable } from '@angular/core';
 import {
+  HttpContextToken,
   HttpErrorResponse,
   HttpEvent,
   HttpHandler,
@@ -10,6 +11,12 @@ import { Router } from '@angular/router';
 import { Observable, catchError, throwError } from 'rxjs';
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { AuthService } from '../services/auth.service';
+
+/**
+ * Marca una petición cuyo componente muestra sus propios errores (incluido el 401):
+ * el interceptor no muestra avisos ni cierra la sesión, para no perder lo diligenciado.
+ */
+export const MANEJO_ERRORES_PROPIO = new HttpContextToken<boolean>(() => false);
 
 @Injectable()
 export class ErrorInterceptor implements HttpInterceptor {
@@ -22,6 +29,9 @@ export class ErrorInterceptor implements HttpInterceptor {
   intercept(req: HttpRequest<unknown>, next: HttpHandler): Observable<HttpEvent<unknown>> {
     return next.handle(req).pipe(
       catchError((err: HttpErrorResponse) => {
+        if (req.context.get(MANEJO_ERRORES_PROPIO)) {
+          return throwError(() => err);
+        }
         if (err.status === 401) {
           this.auth.logout();
           this.router.navigate(['/login']);
